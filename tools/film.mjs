@@ -1,0 +1,45 @@
+// Drive a page in headless Edge/Chrome: scroll, take frames, check layout, optionally make an MP4.
+// Usage: node tools/film.mjs URL OUT_DIR WIDTH HEIGHT [--mobile] [--at 0,0.1,...] [--video out.mp4 --seconds 14 --until 0.8]
+// Walkthrough: --steps steps.json --fps 50 --gif demo.gif [--gif-width 520]. "frames" in the steps file count tenths of a second at any fps.
+//   50 fps is the GIF maximum (delays are whole hundredths of a second; 60 is not possible). The page clock is slowed to match the recording.
+// Long videos: run several at once into the same OUT_DIR with --part 0/3, 1/3, 2/3, then join v%04d.jpg with ffmpeg (24 fps).
+import { spawn, spawnSync } from "node:child_process"; import { mkdirSync, readFileSync, writeFileSync, existsSync, mkdtempSync, rmSync } from "node:fs"; import { tmpdir } from "node:os"; import { join } from "node:path";
+const [url, out, W, H, ...rest] = process.argv.slice(2), opt = n => { const i = rest.indexOf(n); return i < 0 ? null : rest[i + 1]; }, mobile = rest.includes("--mobile"), sleep = ms => new Promise(r => setTimeout(r, ms));
+const exe = ["C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe", "C:/Program Files/Microsoft/Edge/Application/msedge.exe", "C:/Program Files/Google/Chrome/Application/chrome.exe"].find(existsSync);
+mkdirSync(out, { recursive: true }); const prof = mkdtempSync(join(tmpdir(), "film-")), port = 9300 + Math.floor(Math.random() * 600);
+const br = spawn(exe, ["--headless=new", `--remote-debugging-port=${port}`, `--user-data-dir=${prof}`, "--no-first-run", "--hide-scrollbars", "--enable-unsafe-swiftshader", "about:blank"], { stdio: "ignore" });
+try {
+  let page; for (let i = 0; i < 40 && !page; i++) { await sleep(250); try { page = (await (await fetch(`http://127.0.0.1:${port}/json`)).json()).find(t => t.type === "page"); } catch {} }
+  if (!page) throw Error("browser did not start");
+  const ws = new WebSocket(page.webSocketDebuggerUrl); await new Promise(r => ws.onopen = r); let id = 0; const wait = new Map(), errors = [];
+  ws.onmessage = m => { const d = JSON.parse(m.data); if (d.id) { wait.get(d.id)?.(d); wait.delete(d.id); } else if (d.method === "Runtime.exceptionThrown") errors.push(d.params.exceptionDetails.exception?.description || d.params.exceptionDetails.text); else if (d.method === "Runtime.consoleAPICalled") errors.push("console: " + d.params.args.map(a => a.value).join(" ")); };
+  const send = (method, params = {}) => new Promise(r => { wait.set(++id, r); ws.send(JSON.stringify({ id, method, params })); });
+  const js = async e => { const r = await send("Runtime.evaluate", { expression: e, awaitPromise: true, returnByValue: true }); if (r.result.exceptionDetails) throw Error(r.result.exceptionDetails.exception?.description); return r.result.result.value; };
+  await send("Runtime.enable"); await send("Page.enable");
+  await send("Emulation.setDeviceMetricsOverride", { width: +W, height: +H, deviceScaleFactor: 1, mobile }); if (mobile) await send("Emulation.setTouchEmulationEnabled", { enabled: true, maxTouchPoints: 5 });
+  const fps = +(opt("--fps") || 10), k = Math.max(1, Math.round(fps / 10)), smooth = k > 1; let hold = 0;
+  if (smooth) await send("Page.addScriptToEvaluateOnNewDocument", { source: `{const real=requestAnimationFrame.bind(window);let q=new Map,id=0,now=performance.now(),live=true;window.__raf=real;performance.now=()=>now;window.requestAnimationFrame=f=>{q.set(++id,f);return id};window.cancelAnimationFrame=i=>q.delete(i);window.__step=ms=>{now+=ms;const a=q;q=new Map;for(const f of a.values())f(now)};window.__manual=()=>{live=false};const loop=()=>{if(live){__step(16.7);real(loop)}};real(loop)}` });
+  await send("Page.navigate", { url }); await sleep(1500);
+  await js(`document.documentElement.style.scrollBehavior="auto";document.querySelectorAll("img").forEach(i=>i.loading="eager");Promise.race([Promise.all([...document.images].filter(i=>i.src).map(i=>i.decode().catch(()=>{}))),new Promise(r=>setTimeout(r,6000))]).then(()=>1)`);
+  const max = await js("document.documentElement.scrollHeight-innerHeight"), shot = async n => writeFileSync(join(out, n), Buffer.from((await send("Page.captureScreenshot", { format: "jpeg", quality: 82 })).result.data, "base64"));
+  const to = async y => { await js(`scrollTo(0,${y});new Promise(r=>{const f=window.__raf||requestAnimationFrame;f(()=>f(()=>r(1)))})`); };
+  if (opt("--steps")) { // walkthrough with a visible cursor; steps file: [{to:"selector or 0-1", frames}, {over:"selector", path:[x0,y0,x1,y1], frames, drag}, {click:"selector", frames}]
+    await js(`{const c=document.createElement("div");c.id="demo-cursor";c.innerHTML='<svg width="34" height="34" viewBox="0 0 24 24"><path d="M4 2l15 11-7 1-3.500 7z" fill="#fff" stroke="#000" stroke-width="1.500"/></svg>';c.style.cssText="position:fixed;left:0;top:0;z-index:99999;pointer-events:none;transform:translate(-99px,-99px)";document.body.append(c);addEventListener("mousemove",e=>c.style.transform="translate("+(e.clientX-5)+"px,"+(e.clientY-3)+"px)",true)}`);
+    let n = 0, cx = W * .6, cy = H * .7; const ease = t => t * t * (3 - 2 * t), snap = async () => { await js(smooth ? `__step(${1000 / fps});new Promise(r=>__raf(()=>r(1)))` : "new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(()=>r(1))))"); await shot(`v${String(n++).padStart(4, "0")}.jpg`); };
+    const mouse = (type, x, y, down) => send("Input.dispatchMouseEvent", { type, x, y, button: type === "mouseMoved" && !down ? "none" : "left", buttons: down ? 1 : 0, clickCount: type === "mouseMoved" ? 0 : 1 });
+    const spot = async (q, fx = .5, fy = .5) => js(`{const r=document.querySelector(${JSON.stringify(q)}).getBoundingClientRect();[r.left+r.width*${fx},r.top+r.height*${fy}]}`);
+    const glide = async (x, y, f, down) => { const a = cx, b = cy; for (let i = 1; i <= f; i++) { const t = ease(i / f); cx = a + (x - a) * t; cy = b + (y - b) * t; await mouse("mouseMoved", cx, cy, down); await snap(); } };
+    if (smooth) { await js("__manual()"); await snap(); const t0 = Date.now(); for (let i = 0; i < 8; i++) await snap(); hold = (Date.now() - t0) / 8; n = 0; await send("Animation.enable"); await send("Animation.setPlaybackRate", { playbackRate: 1000 / fps / hold }); }
+    for (const st of JSON.parse(readFileSync(opt("--steps"), "utf8"))) { const f = (st.frames || 10) * k;
+      if ("to" in st) { const a = await js("scrollY"), b = typeof st.to === "number" ? max * st.to : a + await js(`document.querySelector(${JSON.stringify(st.to)}).getBoundingClientRect().top-(${st.gap ?? 90})`); for (let i = 1; i <= f; i++) { const t = st.linear ? i / f : ease(i / f); await to(a + (b - a) * t); await snap(); } }
+      else if (st.over) { await glide(...await spot(st.over, st.path[0], st.path[1]), 5 * k); if (st.drag) await mouse("mousePressed", cx, cy, true); await glide(...await spot(st.drag ? st.within || st.over : st.over, st.path[2], st.path[3]), f, st.drag); if (st.drag) await mouse("mouseReleased", cx, cy); }
+      else if (st.click) { await glide(...await spot(st.click), 5 * k); await mouse("mousePressed", cx, cy, true); await mouse("mouseReleased", cx, cy); for (let i = 0; i < f; i++) await snap(); }
+      else for (let i = 0; i < f; i++) await snap(); }
+    console.log("frames", n, "ms per frame", Math.round(hold));
+    if (opt("--gif")) { const g = spawnSync("ffmpeg", ["-y", "-loglevel", "error", "-framerate", String(fps), "-i", join(out, "v%04d.jpg"), "-frames:v", String(n), "-vf", `scale=${opt("--gif-width") || 520}:-1:flags=lanczos,split[a][b];[a]palettegen=max_colors=80:stats_mode=diff[p];[b][p]paletteuse=dither=bayer:bayer_scale=5:diff_mode=rectangle`, opt("--gif")]); console.log("gif", g.status, g.stderr + ""); } }
+  else if (opt("--video")) { const fps = 24, n = Math.round(+(opt("--seconds") || 14) * fps), end = +(opt("--until") || 1); const [part, parts] = (opt("--part") || "0/1").split("/").map(Number); for (let i = Math.floor(n * part / parts); i < Math.floor(n * (part + 1) / parts); i++) { const t = i / (n - 1); await to(max * end * (t * .75 + .25 * t * t * (3 - 2 * t))); await shot(`v${String(i).padStart(4, "0")}.jpg`); }
+    if (parts === 1) { const r = spawnSync("ffmpeg", ["-y", "-loglevel", "error", "-framerate", fps, "-i", join(out, "v%04d.jpg"), "-vf", "scale=trunc(iw/2)*2:-2", "-c:v", "libx264", "-crf", "27", "-pix_fmt", "yuv420p", "-movflags", "+faststart", opt("--video")]); console.log("video", r.status, r.stderr + ""); } }
+  else for (const [i, a] of (opt("--at") || "0,0.25,0.5,0.75,1").split(",").entries()) { await to(max * a); await sleep(700); await shot(`${String(i).padStart(2, "0")}.jpg`); }
+  console.log(JSON.stringify({ size: `${W}x${H}`, sidewaysScroll: await js("document.documentElement.scrollWidth-innerWidth"), pageHeight: max, broken: await js("[...document.images].filter(i=>i.getAttribute('src')&&!i.naturalWidth).map(i=>i.src)"), errors }));
+  ws.close();
+} finally { spawnSync("taskkill", ["/T", "/F", "/PID", String(br.pid)]); await sleep(300); try { rmSync(prof, { recursive: true, force: true }); } catch {} }

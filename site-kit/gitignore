@@ -1,0 +1,11 @@
+# The full mirror and photo library are large and not ours to redistribute, and old pages can hold keys or bank details.
+# Records are kept, plus the source photos the mock uses (added with git add -f).
+assets/**
+!assets/**/
+!assets/**/manifest.json
+!assets/**/sources.json
+!assets/**/pages.txt
+*.eml
+.env*
+.claude/settings.local.json
+__pycache__/

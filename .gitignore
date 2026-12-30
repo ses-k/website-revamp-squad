@@ -1,0 +1,11 @@
+# this repository is public: nothing that names a business goes in it
+# every website is its own private repository
+projects/
+# the list of websites, for tools/site_repo.py
+sites.json
+# old studio log; each site now keeps its own contacts.csv
+contacts.csv
+*.eml
+.env*
+.claude/settings.local.json
+__pycache__/
